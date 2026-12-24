@@ -175,6 +175,39 @@ func TestFollowSymlinkDoesNotBypassProtectedRoot(t *testing.T) {
 	}
 }
 
+func TestFollowSymlinkRejectsCanonicalProtectedRoot(t *testing.T) {
+	if os.Getenv("BE_CRASHER_SYMLINK_ALLOW") == "1" {
+		runCrasherSymlink(t, true)
+		return
+	}
+
+	targetDir := t.TempDir()
+	sentinelPath := filepath.Join(targetDir, "stale-sentinel")
+	if err := os.WriteFile(sentinelPath, []byte("untouched"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	setAge(sentinelPath, 2)
+	homeAlias := filepath.Join(t.TempDir(), "home-alias")
+	if err := os.Symlink(targetDir, homeAlias); err != nil {
+		t.Fatal(err)
+	}
+	linkPath := filepath.Join(t.TempDir(), "link-to-home-alias")
+	if err := os.Symlink(homeAlias, linkPath); err != nil {
+		t.Fatal(err)
+	}
+
+	cmd := exec.Command(testBinaryPath, "-test.run=TestFollowSymlinkRejectsCanonicalProtectedRoot")
+	cmd.Env = append(os.Environ(), "HOME="+homeAlias, "BE_CRASHER_SYMLINK_ALLOW=1", "RMSTALE_TEST_PATH="+linkPath)
+	out, err := cmd.CombinedOutput()
+	exitErr, ok := err.(*exec.ExitError)
+	if !ok || exitErr.ExitCode() != exitProcessingError {
+		t.Fatalf("expected protected-root rejection (exit %d), got %v: %s", exitProcessingError, err, out)
+	}
+	if !strings.Contains(string(out), "protected root") || !exists(sentinelPath) {
+		t.Fatalf("canonical protected target was not safely rejected: %s", out)
+	}
+}
+
 func runCrasherSymlink(t *testing.T, follow bool) {
 	path := os.Getenv("RMSTALE_TEST_PATH")
 	if path == "" {

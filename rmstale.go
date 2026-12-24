@@ -112,27 +112,10 @@ func run() int {
 	}
 	folder = filepath.Clean(abs)
 
-	if err := validatePath(folder, allowSystemPaths); err != nil {
+	if err := validateTargetPath(folder, allowSystemPaths, followSymlinks); err != nil {
 		fmt.Fprintln(os.Stderr, errPrefix, err)
 		flag.Usage()
 		return exitProcessingError
-	}
-
-	if err := validateNoSymlink(folder, followSymlinks); err != nil {
-		fmt.Fprintln(os.Stderr, errPrefix, err)
-		flag.Usage()
-		return exitProcessingError
-	}
-	if followSymlinks && !allowSystemPaths {
-		resolved, err := filepath.EvalSymlinks(folder)
-		if err != nil {
-			fmt.Fprintf(os.Stderr, "%s --path %q: %v\n", errPrefix, folder, err)
-			return exitProcessingError
-		}
-		if err := validatePath(resolved, false); err != nil {
-			fmt.Fprintln(os.Stderr, errPrefix, err)
-			return exitProcessingError
-		}
 	}
 
 	defer logger.Init("rmstale", true, true, io.Discard).Close()
@@ -208,6 +191,25 @@ func validatePath(folder string, allowSystemPaths bool) error {
 	return nil
 }
 
+// validateTargetPath applies the lexical root check, the default symlink
+// refusal, and the resolved-root check when following symlinks is requested.
+func validateTargetPath(folder string, allowSystemPaths, followSymlinks bool) error {
+	if err := validatePath(folder, allowSystemPaths); err != nil {
+		return err
+	}
+	if err := validateNoSymlink(folder, followSymlinks); err != nil {
+		return err
+	}
+	if !followSymlinks || allowSystemPaths {
+		return nil
+	}
+	resolved, err := filepath.EvalSymlinks(folder)
+	if err != nil {
+		return fmt.Errorf("--path %q: %w", folder, err)
+	}
+	return validatePath(resolved, false)
+}
+
 // protectedRoots returns the exact-match deny list of filesystem roots that
 // validatePath refuses to descend into without --allow-system-paths. The list
 // is deliberately small and restricted to top-level locations that either
@@ -226,6 +228,13 @@ func protectedRoots() []string {
 	if home, err := os.UserHomeDir(); err == nil && home != "" {
 		if absHome, err := filepath.Abs(home); err == nil {
 			roots = append(roots, filepath.Clean(absHome))
+		}
+	}
+	// A followed link can resolve to a different spelling of a protected
+	// root (for example /etc -> /private/etc on macOS).
+	for _, root := range roots {
+		if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != root {
+			roots = append(roots, resolved)
 		}
 	}
 	return roots
