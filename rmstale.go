@@ -29,10 +29,11 @@ func usage() string {
   -e, --extension            Filter files for a defined file extension. This flag only applies to files, not directories. (default %q)
   -p, --path                 Path to a folder to process. (default %s)
   --allow-system-paths       Permit rmstale to operate on protected system roots (/, C:\, /etc, /usr, /var, /boot, /proc, /sys, $HOME). Sub-paths of those roots are reachable by default. (default %v)
+  --follow-symlinks          Follow a symlinked --path. Pre-existing final-component symlinks are refused by default; this does not prevent later path swaps. (default %v)
   -v, --version              Displays the version of rmstale that is currently running. (default %v)
   -y, --confirm              Allows for processing without confirmation prompt, useful for scheduling. (default %v)
   --prune-empty-dirs         Remove empty directories even if they are not stale. (default %v)
-`, false, "", filepath.FromSlash(os.TempDir()), false, false, false, false)
+`, false, "", filepath.FromSlash(os.TempDir()), false, false, false, false, false)
 }
 
 func main() {
@@ -54,6 +55,7 @@ func run() int {
 		extMsg           string
 		dryRun           bool
 		allowSystemPaths bool
+		followSymlinks   bool
 	)
 	flag.StringVar(&folder, "p", os.TempDir(), "Path to check for stale files.")
 	flag.StringVar(&folder, "path", os.TempDir(), "Path to check for stale files.")
@@ -68,6 +70,7 @@ func run() int {
 	flag.BoolVar(&dryRun, "d", false, "Dry run mode, no files will be removed.")
 	flag.BoolVar(&dryRun, "dry-run", false, "Dry run mode, no files will be removed.")
 	flag.BoolVar(&allowSystemPaths, "allow-system-paths", false, "Permit rmstale to operate on protected system roots (see validatePath).")
+	flag.BoolVar(&followSymlinks, "follow-symlinks", false, "Follow a symlinked --path.")
 	var pruneEmptyDirs bool
 	flag.BoolVar(&pruneEmptyDirs, "prune-empty-dirs", false, "Remove empty directories even if they are not stale.")
 
@@ -90,7 +93,7 @@ func run() int {
 	}
 
 	if err := validateAge(age); err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
+		fmt.Fprintln(os.Stderr, errPrefix, err)
 		flag.Usage()
 		return exitProcessingError
 	}
@@ -103,14 +106,14 @@ func run() int {
 	// check below.
 	abs, err := filepath.Abs(folder)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: --path %q: %v\n", folder, err)
+		fmt.Fprintf(os.Stderr, "%s --path %q: %v\n", errPrefix, folder, err)
 		flag.Usage()
 		return exitProcessingError
 	}
 	folder = filepath.Clean(abs)
 
-	if err := validatePath(folder, allowSystemPaths); err != nil {
-		fmt.Fprintln(os.Stderr, "Error:", err)
+	if err := validateTargetPath(folder, allowSystemPaths, followSymlinks); err != nil {
+		fmt.Fprintln(os.Stderr, errPrefix, err)
 		flag.Usage()
 		return exitProcessingError
 	}
@@ -141,6 +144,8 @@ const (
 	exitSuccess         = 0
 	exitProcessingError = 1
 )
+
+const errPrefix = "Error:"
 
 // versionInfo returns the version information of the rmstale application
 func versionInfo() string {
@@ -186,6 +191,25 @@ func validatePath(folder string, allowSystemPaths bool) error {
 	return nil
 }
 
+// validateTargetPath applies the lexical root check, the default symlink
+// refusal, and the resolved-root check when following symlinks is requested.
+func validateTargetPath(folder string, allowSystemPaths, followSymlinks bool) error {
+	if err := validatePath(folder, allowSystemPaths); err != nil {
+		return err
+	}
+	if err := validateNoSymlink(folder, followSymlinks); err != nil {
+		return err
+	}
+	if !followSymlinks || allowSystemPaths {
+		return nil
+	}
+	resolved, err := filepath.EvalSymlinks(folder)
+	if err != nil {
+		return fmt.Errorf("--path %q: %w", folder, err)
+	}
+	return validatePath(resolved, false)
+}
+
 // protectedRoots returns the exact-match deny list of filesystem roots that
 // validatePath refuses to descend into without --allow-system-paths. The list
 // is deliberately small and restricted to top-level locations that either
@@ -206,7 +230,35 @@ func protectedRoots() []string {
 			roots = append(roots, filepath.Clean(absHome))
 		}
 	}
+	// A followed link can resolve to a different spelling of a protected
+	// root (for example /etc -> /private/etc on macOS).
+	for _, root := range roots {
+		if resolved, err := filepath.EvalSymlinks(root); err == nil && resolved != root {
+			roots = append(roots, resolved)
+		}
+	}
 	return roots
+}
+
+// validateNoSymlink rejects a pre-existing final-component symlink unless
+// explicitly allowed. It does not prevent a path swap after this check.
+func validateNoSymlink(folder string, followSymlinks bool) error {
+	if followSymlinks {
+		return nil
+	}
+	abs, err := filepath.Abs(folder)
+	if err != nil {
+		return fmt.Errorf("--path %q: %w", folder, err)
+	}
+	fi, err := os.Lstat(filepath.Clean(abs))
+	if err != nil {
+		// Leave missing paths to procDir's existing error handling.
+		return nil
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("--path %q is a symbolic link; refusing to follow it (pass --follow-symlinks to override)", folder)
+	}
+	return nil
 }
 
 // prompt prompts the user for confirmation before proceeding.
