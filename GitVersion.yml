@@ -1,5 +1,6 @@
+calculation:
+  major-version-bump-message: "(BREAKING CHANGES?|major)(\\(.*?\\))?:\\s?"
+  minor-version-bump-message: "(feature|minor|feat)(\\(.*?\\))?:\\s?"
+  no-bump-message: "(build|chore|ci|doc|docs|none|perf|refactor|skip|test|tests)(\\(.*?\\))?:\\s?"
+  patch-version-bump-message: "(fix|patch|hotfix)(\\(.*?\\))?:\\s?"
 workflow: TrunkBased/preview1
-major-version-bump-message: (BREAKING CHANGES?|major)(\(.*?\))?:\s?
-minor-version-bump-message: (feature|minor|feat)(\(.*?\))?:\s?
-patch-version-bump-message: (fix|patch|hotfix)(\(.*?\))?:\s?
-no-bump-message: (build|chore|ci|doc|docs|none|perf|refactor|skip|test|tests)(\(.*?\))?:\s?
