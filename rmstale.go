@@ -29,7 +29,7 @@ func usage() string {
   -e, --extension            Filter files for a defined file extension. This flag only applies to files, not directories. (default %q)
   -p, --path                 Path to a folder to process. (default %s)
   --allow-system-paths       Permit rmstale to operate on protected system roots (/, C:\, /etc, /usr, /var, /boot, /proc, /sys, $HOME). Sub-paths of those roots are reachable by default. (default %v)
-  --follow-symlinks          Follow a --path that is a symbolic link. Refused by default to close a TOCTOU / confused-deputy hazard (BSOD-284). (default %v)
+  --follow-symlinks          Follow a symlinked --path. Pre-existing final-component symlinks are refused by default; this does not prevent later path swaps. (default %v)
   -v, --version              Displays the version of rmstale that is currently running. (default %v)
   -y, --confirm              Allows for processing without confirmation prompt, useful for scheduling. (default %v)
   --prune-empty-dirs         Remove empty directories even if they are not stale. (default %v)
@@ -70,7 +70,7 @@ func run() int {
 	flag.BoolVar(&dryRun, "d", false, "Dry run mode, no files will be removed.")
 	flag.BoolVar(&dryRun, "dry-run", false, "Dry run mode, no files will be removed.")
 	flag.BoolVar(&allowSystemPaths, "allow-system-paths", false, "Permit rmstale to operate on protected system roots (see validatePath).")
-	flag.BoolVar(&followSymlinks, "follow-symlinks", false, "Follow a --path that is a symbolic link. Refused by default (BSOD-284).")
+	flag.BoolVar(&followSymlinks, "follow-symlinks", false, "Follow a symlinked --path.")
 	var pruneEmptyDirs bool
 	flag.BoolVar(&pruneEmptyDirs, "prune-empty-dirs", false, "Remove empty directories even if they are not stale.")
 
@@ -106,7 +106,7 @@ func run() int {
 	// check below.
 	abs, err := filepath.Abs(folder)
 	if err != nil {
-		fmt.Fprintf(os.Stderr, "Error: --path %q: %v\n", folder, err)
+		fmt.Fprintf(os.Stderr, "%s --path %q: %v\n", errPrefix, folder, err)
 		flag.Usage()
 		return exitProcessingError
 	}
@@ -122,6 +122,17 @@ func run() int {
 		fmt.Fprintln(os.Stderr, errPrefix, err)
 		flag.Usage()
 		return exitProcessingError
+	}
+	if followSymlinks && !allowSystemPaths {
+		resolved, err := filepath.EvalSymlinks(folder)
+		if err != nil {
+			fmt.Fprintf(os.Stderr, "%s --path %q: %v\n", errPrefix, folder, err)
+			return exitProcessingError
+		}
+		if err := validatePath(resolved, false); err != nil {
+			fmt.Fprintln(os.Stderr, errPrefix, err)
+			return exitProcessingError
+		}
 	}
 
 	defer logger.Init("rmstale", true, true, io.Discard).Close()
@@ -149,13 +160,9 @@ func run() int {
 const (
 	exitSuccess         = 0
 	exitProcessingError = 1
-	// errPrefix is the leading token used when reporting a usage or
-	// validation error to stderr. It is shared by every guard in run()
-	// so the wording stays consistent and the literal is not duplicated
-	// (SonarCloud S1192: "Define a constant instead of duplicating this
-	// literal 'Error:' 3 times").
-	errPrefix = "Error:"
 )
+
+const errPrefix = "Error:"
 
 // versionInfo returns the version information of the rmstale application
 func versionInfo() string {
@@ -224,33 +231,19 @@ func protectedRoots() []string {
 	return roots
 }
 
-// validateNoSymlink refuses a --path whose final component is a symbolic
-// link unless the caller opts in with --follow-symlinks. This closes the
-// TOCTOU / confused-deputy hazard described in BSOD-284 where an attacker
-// can swap the target directory for a symlink to a sensitive location
-// between scheduling and execution (e.g. ln -s /etc /tmp/scratch), causing
-// os.Stat to follow the link and operate on the target.
-//
-// filepath.Abs/Clean are lexical and do NOT resolve symlinks, so the
-// canonicalised path handed in by run() still names the symlink itself; the
-// Lstat below therefore reports the symlink's own mode rather than the
-// target's. Non-existent paths are returned as nil so procDir's existing
-// os.Stat error reporting remains the single source of truth for that case.
-//
-// BSOD-284 scope: this guard inspects only the final path component. A
-// symlink in an intermediate component (e.g. /tmp/link/sub) is not
-// detected; the Lstat-based check is intentionally preferred over
-// filepath.EvalSymlinks because the latter requires the path to exist and
-// is not trivially cross-platform. The boundary is documented so reviewers
-// know exactly what the guard does and does not cover.
+// validateNoSymlink rejects a pre-existing final-component symlink unless
+// explicitly allowed. It does not prevent a path swap after this check.
 func validateNoSymlink(folder string, followSymlinks bool) error {
 	if followSymlinks {
 		return nil
 	}
-	fi, err := os.Lstat(folder)
+	abs, err := filepath.Abs(folder)
 	if err != nil {
-		// Path does not exist or is unreadable: defer to procDir's
-		// existing os.Stat error handling rather than masking it.
+		return fmt.Errorf("--path %q: %w", folder, err)
+	}
+	fi, err := os.Lstat(filepath.Clean(abs))
+	if err != nil {
+		// Leave missing paths to procDir's existing error handling.
 		return nil
 	}
 	if fi.Mode()&os.ModeSymlink != 0 {

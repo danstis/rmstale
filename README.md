@@ -100,7 +100,7 @@ rm rmstale.tar.gz
 | -e, --extension      | Filter files for a defined file extension. This flag only applies to files, not directories.                                                                             | *(empty)*       |
 | -p, --path           | Path to a folder to process. Resolved to an absolute, cleaned path before use. Refused when it equals a protected filesystem root (see `--allow-system-paths`).          | system temp dir |
 | --allow-system-paths | Permit rmstale to operate on protected system roots (`/`, `C:\`, `/etc`, `/usr`, `/var`, `/boot`, `/proc`, `/sys`, or the current user's home directory). Sub-paths remain reachable by default. | `false`         |
-| --follow-symlinks    | Follow a `--path` whose final component is a symbolic link. Refused by default to close a TOCTOU / confused-deputy hazard (an attacker could swap a scheduled target for `ln -s /etc /tmp/scratch` between scheduling and execution). | `false`         |
+| --follow-symlinks    | Follow a symlinked `--path`; pre-existing final-component symlinks are refused by default. When enabled, resolved protected roots still require `--allow-system-paths`. | `false`         |
 | --prune-empty-dirs   | Remove empty directories even if they are not stale.                                                                                                                     | `false`         |
 | -v, --version        | Displays the version of rmstale that is currently running.                                                                                                               | `false`         |
 | -y, --confirm        | Allows for processing without confirmation prompt, useful for scheduling.                                                                                                | `false`         |
@@ -123,10 +123,10 @@ could destroy system state).
 
 #### Safety: symbolic-link `--path`
 
-`rmstale` refuses to follow a `--path` whose final component is a symbolic
-link unless `--follow-symlinks` is set. Without this guard, `os.Stat` happily
-follows the link and the tool processes the target directory instead of the
-path the caller typed. This is exploitable in two common scenarios:
+`rmstale` rejects a pre-existing `--path` whose final component is a symbolic
+link unless `--follow-symlinks` is set. Otherwise, `os.Stat` follows the link
+and the tool processes the target directory instead of the path the caller
+typed. This matters in two common scenarios:
 
 - **TOCTOU on scheduled jobs.** A scheduled `rmstale -p /tmp/scratch` reads
   its `--path` at start-up. If, between scheduling and execution, an attacker
@@ -142,6 +142,10 @@ component such as `-p /tmp/link/sub`. Callers who genuinely need the old
 follow-the-symlink behaviour (e.g. legacy cron jobs) can pass
 `--follow-symlinks` after reviewing the consequences; this is a behaviour
 change for anyone previously relying on a symlinked `-p` without the flag.
+When enabled, the resolved target is checked against protected roots and
+requires `--allow-system-paths` if it matches one. The preflight check does
+not prevent a path swap after validation, including while the tool waits for
+interactive confirmation; `procDir` still traverses the path by name.
 
 ### Usage Examples
 

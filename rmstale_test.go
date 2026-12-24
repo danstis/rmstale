@@ -650,6 +650,15 @@ func TestMainHelpShowsDefaults(t *testing.T) {
 	if !strings.Contains(output, "--prune-empty-dirs") {
 		t.Fatal("expected --prune-empty-dirs in usage output")
 	}
+	for _, line := range strings.Split(output, "\n") {
+		if strings.Contains(line, "--follow-symlinks") {
+			if !strings.Contains(line, "(default false)") {
+				t.Fatalf("expected --follow-symlinks default false, got %q", line)
+			}
+			return
+		}
+	}
+	t.Fatal("expected --follow-symlinks in usage output")
 }
 
 func TestGetExt(t *testing.T) {
