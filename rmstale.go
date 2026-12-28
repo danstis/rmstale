@@ -293,7 +293,7 @@ func getDirectoryContents(fp string) ([]fs.FileInfo, error) {
 // It returns any error from the underlying removal so the caller can
 // aggregate failures across the directory tree.
 func processFile(item fs.FileInfo, fp, rootFolder string, age int, ext string, dryRun bool) error {
-	if isStale(item, age) && matchExt(item.Name(), ext) {
+	if shouldRemoveFile(item, age, ext) {
 		return removeItem(path.Join(fp, item.Name()), rootFolder, dryRun)
 	}
 	return nil
@@ -307,15 +307,47 @@ func handleEmptyDirectory(fp string, di fs.FileInfo, age int, ext, rootFolder st
 	if err != nil {
 		return err
 	}
-	if empty {
-		// Remove if pruneEmptyDirs is set, OR if the directory is stale and no extension filter is active.
-		// The extension filter makes directory removal conservative by default to avoid deleting
-		// directory structures when only certain file types are being cleaned up.
-		if pruneEmptyDirs || (isStale(di, age) && ext == "") {
-			return removeItem(fp, rootFolder, dryRun)
-		}
+	if !empty && dryRun {
+		// A dry run leaves the contents in place, so work out whether a real run would have emptied fp.
+		empty = wouldBeEmpty(fp, age, ext, pruneEmptyDirs)
+	}
+	if empty && shouldRemoveDir(di, age, ext, pruneEmptyDirs) {
+		return removeItem(fp, rootFolder, dryRun)
 	}
 	return nil
+}
+
+// shouldRemoveFile reports whether a file is stale and matches the extension filter.
+func shouldRemoveFile(item fs.FileInfo, age int, ext string) bool {
+	return isStale(item, age) && matchExt(item.Name(), ext)
+}
+
+// shouldRemoveDir reports whether a directory should be removed once it is empty.
+func shouldRemoveDir(di fs.FileInfo, age int, ext string, pruneEmptyDirs bool) bool {
+	// Remove if pruneEmptyDirs is set, OR if the directory is stale and no extension filter is active.
+	// The extension filter makes directory removal conservative by default to avoid deleting
+	// directory structures when only certain file types are being cleaned up.
+	return pruneEmptyDirs || (isStale(di, age) && ext == "")
+}
+
+// wouldBeEmpty reports whether a real run would remove everything inside the directory.
+// A directory that cannot be read is treated as not empty; procDir already reports that error.
+func wouldBeEmpty(fp string, age int, ext string, pruneEmptyDirs bool) bool {
+	infos, err := getDirectoryContents(fp)
+	if err != nil {
+		return false
+	}
+	for _, item := range infos {
+		if item.IsDir() {
+			if !shouldRemoveDir(item, age, ext, pruneEmptyDirs) ||
+				!wouldBeEmpty(path.Join(fp, item.Name()), age, ext, pruneEmptyDirs) {
+				return false
+			}
+		} else if !shouldRemoveFile(item, age, ext) {
+			return false
+		}
+	}
+	return true
 }
 
 // isEmpty checks if a directory is empty.
