@@ -10,6 +10,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -817,6 +818,86 @@ func TestHandleEmptyDirectoryWithPruneAndExtensionFilter(t *testing.T) {
 	if exists(subDir) {
 		t.Fatal("directory should have been removed with pruneEmptyDirs even with extension filter")
 	}
+}
+
+// TestDryRunListsEmptiedDirectories verifies that a dry run lists the same items
+// a real run removes, including directories that only become empty during the run.
+// The dry run uses a subprocess because the default logger keeps the original stdout.
+func TestDryRunListsEmptiedDirectories(t *testing.T) {
+	if args := os.Getenv("RMSTALE_TEST_DRY_RUN_ARGS"); args != "" {
+		flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+		os.Args = append([]string{"rmstale"}, strings.Split(args, "\n")...)
+		if code := run(); code != exitSuccess {
+			t.Fatalf("dry run returned exit code %d", code)
+		}
+		return
+	}
+
+	for _, tt := range []struct {
+		name string
+		args []string
+		want []string
+	}{
+		{"no filter", nil, []string{"mixed/old.log", "nested/sub/old.log", "nested/sub", "nested", "recent/old.log"}},
+		{"extension", []string{"-e", "log"}, []string{"mixed/old.log", "nested/sub/old.log", "recent/old.log"}},
+		{"extension with prune", []string{"-e", "log", "--prune-empty-dirs"}, []string{"mixed/old.log", "nested/sub/old.log", "nested/sub", "nested", "recent/old.log", "recent"}},
+		{"extension without matches", []string{"-e", "txt", "--prune-empty-dirs"}, nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			root := dryRunTree(t)
+
+			args := append([]string{"-a", "14", "-y", "-p", root}, tt.args...)
+			cmd := exec.Command(testBinaryPath, "-test.run=TestDryRunListsEmptiedDirectories")
+			cmd.Env = append(os.Environ(), "RMSTALE_TEST_DRY_RUN_ARGS="+strings.Join(append(args, "-d"), "\n"))
+			out, err := cmd.CombinedOutput()
+			if err != nil {
+				t.Fatalf("dry run failed: %v, output: %s", err, out)
+			}
+			for _, item := range tt.want {
+				name := filepath.Join(root, item)
+				if !exists(name) {
+					t.Errorf("dry run removed %q", item)
+				}
+				if !strings.Contains(string(out), fmt.Sprintf("[DRY RUN] '%s' would be removed", name)) {
+					t.Errorf("dry run did not list %q, output: %s", item, out)
+				}
+			}
+			if got := strings.Count(string(out), "[DRY RUN]"); got != len(tt.want) {
+				t.Errorf("dry run listed %d items, want %d, output: %s", got, len(tt.want), out)
+			}
+
+			flag.CommandLine = flag.NewFlagSet(os.Args[0], flag.ExitOnError)
+			os.Args = append([]string{"rmstale"}, args...)
+			if code := run(); code != exitSuccess {
+				t.Fatalf("real run returned exit code %d", code)
+			}
+			for _, item := range []string{"mixed", "mixed/new.log", "mixed/old.log", "nested", "nested/sub", "nested/sub/old.log", "recent", "recent/old.log"} {
+				removed := !exists(filepath.Join(root, item))
+				if want := slices.Contains(tt.want, item); removed != want {
+					t.Errorf("real run: %q removed = %v, want %v", item, removed, want)
+				}
+			}
+		})
+	}
+}
+
+// dryRunTree creates the directory tree used by TestDryRunListsEmptiedDirectories.
+// Everything is 30 days old except mixed/new.log and the recent directory.
+func dryRunTree(t *testing.T) string {
+	root := t.TempDir()
+	for _, file := range []string{"mixed/new.log", "mixed/old.log", "nested/sub/old.log", "recent/old.log"} {
+		name := filepath.Join(root, file)
+		if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range []string{"mixed/old.log", "nested/sub/old.log", "recent/old.log", "mixed", "nested/sub", "nested"} {
+		setAge(filepath.Join(root, item), 30)
+	}
+	return root
 }
 
 // TestProcDirWithFileAsPath tests procDir when given a file path instead of directory
