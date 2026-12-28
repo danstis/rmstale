@@ -844,19 +844,7 @@ func TestDryRunListsEmptiedDirectories(t *testing.T) {
 		{"extension without matches", []string{"-e", "txt", "--prune-empty-dirs"}, nil},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
-			root := t.TempDir()
-			for _, file := range []string{"mixed/new.log", "mixed/old.log", "nested/sub/old.log", "recent/old.log"} {
-				name := filepath.Join(root, file)
-				if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
-					t.Fatal(err)
-				}
-				if err := os.WriteFile(name, nil, 0o600); err != nil {
-					t.Fatal(err)
-				}
-			}
-			for _, item := range []string{"mixed/old.log", "nested/sub/old.log", "recent/old.log", "mixed", "nested/sub", "nested"} {
-				setAge(filepath.Join(root, item), 30)
-			}
+			root := dryRunTree(t)
 
 			args := append([]string{"-a", "14", "-y", "-p", root}, tt.args...)
 			cmd := exec.Command(testBinaryPath, "-test.run=TestDryRunListsEmptiedDirectories")
@@ -891,6 +879,25 @@ func TestDryRunListsEmptiedDirectories(t *testing.T) {
 			}
 		})
 	}
+}
+
+// dryRunTree creates the directory tree used by TestDryRunListsEmptiedDirectories.
+// Everything is 30 days old except mixed/new.log and the recent directory.
+func dryRunTree(t *testing.T) string {
+	root := t.TempDir()
+	for _, file := range []string{"mixed/new.log", "mixed/old.log", "nested/sub/old.log", "recent/old.log"} {
+		name := filepath.Join(root, file)
+		if err := os.MkdirAll(filepath.Dir(name), 0o750); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(name, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, item := range []string{"mixed/old.log", "nested/sub/old.log", "recent/old.log", "mixed", "nested/sub", "nested"} {
+		setAge(filepath.Join(root, item), 30)
+	}
+	return root
 }
 
 // TestProcDirWithFileAsPath tests procDir when given a file path instead of directory
