@@ -35,11 +35,59 @@ jobs:
           custom_tag: ${{ steps.gitversion.outputs.FullSemVer }}
           release_branches: main
           tag_prefix: v
+  binaries:
+    name: Build ${{ matrix.asset }}
+    runs-on: ${{ matrix.os }}
+    needs: tag
+    if: ${{ needs.tag.outputs.prerelease == '' }}
+    strategy:
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: Linux_x86_64
+          - os: ubuntu-24.04-arm
+            asset: Linux_arm64
+          - os: macos-latest
+            asset: Darwin_arm64
+          - os: windows-latest
+            asset: Windows_x86_64
+    steps:
+      - name: Check out code
+        uses: actions/checkout@v7
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+      - name: Run tests
+        run: blood test
+      - name: Build and package
+        shell: bash
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+          ASSET: ${{ matrix.asset }}
+        run: |
+          set -euo pipefail
+          sed -i.bak "s/^const APP_VERSION: str = \".*\"/const APP_VERSION: str = \"$VERSION\"/" rmstale.blood
+          rm rmstale.blood.bak
+          grep -F "const APP_VERSION: str = \"$VERSION\"" rmstale.blood
+          name="rmstale_${VERSION}_${ASSET}"
+          mkdir -p out dist
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            blood build rmstale.main -o out/rmstale.exe
+            cp LICENSE.txt README.md out/
+            (cd out && 7z a "../dist/$name.zip" rmstale.exe LICENSE.txt README.md)
+          else
+            blood build rmstale.main -o out/rmstale
+            cp LICENSE.txt README.md out/
+            tar -czf "dist/$name.tar.gz" -C out rmstale LICENSE.txt README.md
+          fi
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.asset }}
+          path: dist/*
+
   release:
     name: Create Release
     runs-on: ubuntu-latest
-    needs: tag
-    if: ${{ needs.tag.outputs.prerelease == '' }}
+    needs: [tag, binaries]
     steps:
       - name: Check out code
         uses: actions/checkout@v7
@@ -47,18 +95,21 @@ jobs:
           fetch-depth: 0
       - name: Check if commit is tagged
         run: git describe --tags --exact-match
-      - name: Set up Go 1.x
-        uses: actions/setup-go@v7
+      - uses: actions/download-artifact@v4
         with:
-          go-version: ^1.25
-        id: go
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          version: ~> v2
-          args: release --clean
+          path: dist
+          merge-multiple: true
+      - name: Publish GitHub release
         env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: |
+          (cd dist && sha256sum rmstale_* > checksums.txt)
+          gh release create "v$VERSION" dist/* --title "v$VERSION" --generate-notes
+      - name: Unpack the Windows binary for Chocolatey
+        env:
+          VERSION: ${{ needs.tag.outputs.version }}
+        run: unzip "dist/rmstale_${VERSION}_Windows_x86_64.zip" rmstale.exe -d dist
       - name: Replace version in NuSpec file
         uses: cschleiden/replace-tokens@v1
         env:
@@ -118,18 +169,16 @@ jobs:
 
           $targetRelease = $github | Where-Object {-not $_.draft -and -not $_.prerelease} | Select -First 1
           $installerAmd64Url = $targetRelease | Select -ExpandProperty assets -First 1 | Where-Object {$_.name -match 'rmstale_.*_windows_x86_64.zip'} | Select -ExpandProperty browser_download_url
-          $installerArm64Url = $targetRelease | Select -ExpandProperty assets -First 1 | Where-Object {$_.name -match 'rmstale_.*_windows_arm64.zip'} | Select -ExpandProperty browser_download_url
-          $installerX86Url = $targetRelease | Select -ExpandProperty assets -First 1 | Where-Object {$_.name -match 'rmstale_.*_windows_i386.zip'} | Select -ExpandProperty browser_download_url
           $ver = $targetRelease.tag_name.Trim("v")
 
-          if (-not $installerAmd64Url -or -not $installerArm64Url -or -not $installerX86Url -or -not $ver) {
+          if (-not $installerAmd64Url -or -not $ver) {
             Write-Error "One or more installer URLs are empty."
           }
 
           # getting latest wingetcreate file
           iwr https://aka.ms/wingetcreate/latest -OutFile wingetcreate.exe
           try {
-            .\wingetcreate.exe update $wingetPackage --submit --version $ver --urls $installerAmd64Url $installerArm64Url $installerX86Url --token $gitToken
+            .\wingetcreate.exe update $wingetPackage --submit --version $ver --urls $installerAmd64Url --token $gitToken
           } catch {
             Write-Error "Failed to submit the winget package: $_"
           }

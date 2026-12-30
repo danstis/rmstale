@@ -1,0 +1,46 @@
+name: Set up Blood
+description: Installs the Blood toolchain pinned in package.blood, and Clang where the runner lacks it.
+
+runs:
+  using: composite
+  steps:
+    - name: Install Clang
+      if: runner.os == 'Linux'
+      shell: bash
+      run: |
+        command -v clang >/dev/null && command -v ld.lld >/dev/null && exit 0
+        sudo apt-get update
+        sudo apt-get install -y clang lld
+
+    - name: Install Blood
+      shell: bash
+      run: |
+        set -euo pipefail
+        version=$(sed -n 's/^ *toolchain: *"\(.*\)".*/\1/p' package.blood)
+        case "$RUNNER_OS-$RUNNER_ARCH" in
+          Linux-X64)   archive="blood-$version-linux-x86_64.tar.gz" ;;
+          Linux-ARM64) archive="blood-$version-linux-arm64.tar.gz" ;;
+          macOS-ARM64) archive="blood-$version-macos-arm64.tar.gz" ;;
+          Windows-X64) archive="blood-$version-windows-x86_64.zip" ;;
+          *) echo "No Blood release for $RUNNER_OS-$RUNNER_ARCH" >&2; exit 1 ;;
+        esac
+        base="https://github.com/anomalyco/blood/releases/download/v$version"
+        download="$RUNNER_TEMP/blood-download"
+        install="$RUNNER_TEMP/blood"
+        mkdir -p "$download" "$install"
+        cd "$download"
+        curl -fsSLO "$base/$archive"
+        curl -fsSLO "$base/SHA256SUMS.txt"
+        grep "  $archive\$" SHA256SUMS.txt > archive.sha256
+        if command -v sha256sum >/dev/null; then
+          sha256sum -c archive.sha256
+        else
+          shasum -a 256 -c archive.sha256
+        fi
+        if [ "$RUNNER_OS" = "Windows" ]; then
+          7z x -y -o"$install" "$archive" >/dev/null
+          cygpath -w "$install/bin" >> "$GITHUB_PATH"
+        else
+          tar -xzf "$archive" -C "$install"
+          echo "$install" >> "$GITHUB_PATH"
+        fi

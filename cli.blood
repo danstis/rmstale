@@ -1,0 +1,145 @@
+// Command line parsing. Accepts the forms Go's `flag` package accepts, so
+// existing scripts and scheduled tasks keep working.
+namespace rmstale
+
+pub struct Options {
+    pub path: str
+    pub age: i64 = 0
+    pub ext: str = ""
+    pub confirm: bool = false
+    pub dry_run: bool = false
+    pub allow_system_paths: bool = false
+    pub prune_empty_dirs: bool = false
+    pub version: bool = false
+    pub help: bool = false
+    pub flags_seen: u64 = 0
+    pub positional: Vec<str>
+}
+
+/// A command line that could not be parsed.
+pub struct UsageError {
+    pub message: str
+}
+
+priv fn parse_bool(value: str) -> Option<bool> {
+    match value {
+        "1" | "t" | "T" | "true" | "TRUE" | "True" => .Some(true),
+        "0" | "f" | "F" | "false" | "FALSE" | "False" => .Some(false),
+        _ => .None,
+    }
+}
+
+priv fn parse_age(value: str) -> Option<i64> {
+    let parsed: Option<i64> = try std.num.parse_i64(value)
+    parsed
+}
+
+priv fn is_bool_flag(name: str) -> bool {
+    match name {
+        "y" | "confirm" | "d" | "dry-run" | "v" | "version" | "allow-system-paths"
+        | "prune-empty-dirs" => true,
+        _ => false,
+    }
+}
+
+priv fn set_bool(mut opts: Options, name: str, value: bool) {
+    match name {
+        "y" | "confirm" => opts.confirm = value,
+        "d" | "dry-run" => opts.dry_run = value,
+        "v" | "version" => opts.version = value,
+        "allow-system-paths" => opts.allow_system_paths = value,
+        _ => opts.prune_empty_dirs = value,
+    }
+}
+
+pub fn parse_args(args: [str], default_path: str) -> Options fails { UsageError } {
+    let opts = Options { path: default_path.clone(), positional: [] }
+    let i: u64 = 0
+    while i < args.len() {
+        let arg: view str = args[i]
+        if arg.len() < 2 || !arg.starts_with("-") {
+            break
+        }
+        if arg == "--" {
+            i += 1
+            break
+        }
+        let dashes: u64 = if arg.starts_with("--") { 2 } else { 1 }
+        let name: str = arg[dashes..].clone()
+        if name.is_empty() || name.starts_with("-") || name.starts_with("=") {
+            fail UsageError { message: "bad flag syntax: $arg" }
+        }
+        i += 1
+
+        let value: str = ""
+        let has_value = false
+        if (try name.find("=")) is .Ok(at) {
+            value = name[at + 1..].clone()
+            let head: str = name[..at].clone()
+            name = head
+            has_value = true
+        }
+
+        if is_bool_flag(name) {
+            let on = true
+            if has_value {
+                let .Some(parsed) = parse_bool(value) else {
+                    fail UsageError { message: "invalid boolean value \"$value\" for -$name: parse error" }
+                }
+                on = parsed
+            }
+            set_bool(mut opts, name, on)
+            opts.flags_seen += 1
+            continue
+        }
+
+        match name {
+            "p" | "path" | "a" | "age" | "e" | "extension" => {}
+            "h" | "help" => {
+                opts.help = true
+                return opts
+            }
+            _ => fail UsageError { message: "flag provided but not defined: -$name" },
+        }
+
+        if !has_value {
+            if i >= args.len() {
+                fail UsageError { message: "flag needs an argument: -$name" }
+            }
+            value = args[i].clone()
+            i += 1
+        }
+
+        match name {
+            "p" | "path" => opts.path = value.clone(),
+            "e" | "extension" => opts.ext = value.clone(),
+            _ => {
+                let .Some(age) = parse_age(value) else {
+                    fail UsageError { message: "invalid value \"$value\" for flag -$name: parse error" }
+                }
+                opts.age = age
+            }
+        }
+        opts.flags_seen += 1
+    }
+
+    for j in i..args.len() {
+        opts.positional.push(args[j].clone())
+    }
+    opts
+}
+
+pub fn usage(default_path: str) -> str {
+    """
+    Usage of rmstale:
+      -a, --age                  Period in days before an item is considered stale. (REQUIRED)
+      -d, --dry-run              Runs the process in dry-run mode. No files will be removed, but the tool will log the files that would be deleted. (default false)
+      -e, --extension            Filter files for a defined file extension. This flag only applies to files, not directories. (default "")
+      -p, --path                 Path to a folder to process. (default $default_path)
+      --allow-system-paths       Permit rmstale to operate on protected system roots (/, C:\\, /etc, /usr, /var, /boot, /proc, /sys, ${"$"}HOME). Sub-paths of those roots are reachable by default. (default false)
+      -v, --version              Displays the version of rmstale that is currently running. (default false)
+      -y, --confirm              Allows for processing without confirmation prompt, useful for scheduling. (default false)
+      --prune-empty-dirs         Remove empty directories even if they are not stale. (default false)
+
+    """
+}

@@ -1,0 +1,384 @@
+// SAFETY: every test here runs on `std.sys.MemFs`, an in-memory file system.
+// Never provide a host file system (`std.sys.Host`, `std.sys.SystemFs`) or use
+// a temporary directory: this program deletes files, and a bug under test must
+// not be able to reach the disk.
+namespace rmstale
+
+const AGE: i64 = 14
+const DAY_NS: i64 = 86_400_000_000_000
+
+priv fn age_entry(path: str, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    let at = std.time.Timestamp { ns: std.sys.Clock.wall().ns - days * DAY_NS }
+    std.sys.Fs.set_times(path, .Omit, .At(at))?
+}
+
+priv fn add_file(path: str, days: i64) needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    std.sys.write_text(path, "Test file contents")?
+    age_entry(path, days)?
+}
+
+priv fn exists(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    std.sys.Fs.exists(path)?
+}
+
+/// Old and recent files and directories under `/root`.
+priv fn build_tree() needs { std.sys.Fs, std.sys.Clock } fails { std.sys.IoError } {
+    for dir in ["/root/oldEmpty", "/root/oldSub1", "/root/oldSub2", "/root/oldSub3", "/root/recentSub"] {
+        std.sys.Fs.make_dir_all(dir)?
+    }
+    add_file("/root/oldSub1/oldFile2", AGE + 4)?
+    add_file("/root/oldSub2/oldFile3.no", AGE + 4)?
+    add_file("/root/oldSub2/oldFile3.yes", AGE + 4)?
+    add_file("/root/oldSub3/recentFile3", AGE - 4)?
+    add_file("/root/oldFile1", AGE + 4)?
+    add_file("/root/oldFile4.no", AGE + 4)?
+    add_file("/root/oldFile4.yes", AGE + 4)?
+    add_file("/root/recentFile1", AGE - 4)?
+    add_file("/root/recentFile2.no", AGE - 4)?
+    add_file("/root/recentFile2.yes", AGE - 4)?
+    // Directory times are set last, after their contents exist.
+    for dir in ["/root/oldEmpty", "/root/oldSub1", "/root/oldSub2", "/root/oldSub3"] {
+        age_entry(dir, AGE + 4)?
+    }
+    age_entry("/root/recentSub", AGE - 4)?
+}
+
+priv fn policy() -> Policy {
+    Policy { root: "/root", age: AGE }
+}
+
+priv fn clean(p: Policy) -> Vec<str> needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SystemLog } {
+    let errors: Vec<str> = []
+    process_dir(p.root, p, mut errors)
+    errors
+}
+
+priv fn all_present(paths: [str]) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    for path in paths {
+        if !exists(path)? {
+            return false
+        }
+    }
+    true
+}
+
+const EVERY_ENTRY: [str; 15] = [
+    "/root/oldEmpty",
+    "/root/oldSub1",
+    "/root/oldSub2",
+    "/root/oldSub3",
+    "/root/recentSub",
+    "/root/oldSub1/oldFile2",
+    "/root/oldSub2/oldFile3.no",
+    "/root/oldSub2/oldFile3.yes",
+    "/root/oldSub3/recentFile3",
+    "/root/oldFile1",
+    "/root/oldFile4.no",
+    "/root/oldFile4.yes",
+    "/root/recentFile1",
+    "/root/recentFile2.no",
+    "/root/recentFile2.yes",
+]
+
+test "removes stale files and stale empty directories" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, SystemLog.Null } {
+        build_tree()?
+        assert clean(policy()).is_empty()
+        for gone in ["/root/oldFile1", "/root/oldSub1/oldFile2", "/root/oldSub2/oldFile3.no",
+            "/root/oldSub2/oldFile3.yes", "/root/oldFile4.no", "/root/oldFile4.yes", "/root/oldSub1",
+            "/root/oldEmpty"] {
+            assert !exists(gone)?
+        }
+        assert all_present(["/root/recentFile1", "/root/recentFile2.no", "/root/recentFile2.yes",
+            "/root/oldSub3/recentFile3", "/root/recentSub", "/root"])?
+    }
+}
+
+test "an extension filter keeps other files and every directory" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, SystemLog.Null } {
+        build_tree()?
+        assert clean(Policy { ext: "yes", ..policy() }).is_empty()
+        assert !exists("/root/oldSub2/oldFile3.yes")?
+        assert !exists("/root/oldFile4.yes")?
+        assert all_present(["/root/oldSub2/oldFile3.no", "/root/oldFile4.no", "/root/oldFile1",
+            "/root/recentFile2.yes", "/root/oldSub1", "/root/oldSub2", "/root/oldEmpty",
+            "/root/recentSub"])?
+    }
+}
+
+test "a dry run removes nothing and reports what it would remove" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+        build_tree()?
+        assert clean(Policy { dry_run: true, prune_empty_dirs: true, ..policy() }).is_empty()
+        assert all_present(EVERY_ENTRY)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("[DRY RUN]")
+        assert out.contains("oldFile1' would be removed...")
+        assert !out.contains("Removing")
+    }
+}
+
+test "prune-empty-dirs removes recent empty directories too" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, SystemLog.Null } {
+        build_tree()?
+        assert clean(Policy { ext: "yes", prune_empty_dirs: true, ..policy() }).is_empty()
+        assert !exists("/root/recentSub")?
+        assert !exists("/root/oldEmpty")?
+        assert exists("/root/oldSub3")?
+    }
+}
+
+test "the root directory is never removed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, SystemLog.Null } {
+        std.sys.Fs.make_dir_all("/root")?
+        age_entry("/root", AGE + 4)?
+        assert clean(Policy { prune_empty_dirs: true, ..policy() }).is_empty()
+        remove_item("/root", policy())?
+        assert exists("/root")?
+    }
+}
+
+test "links are not followed" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, SystemLog.Null } {
+        std.sys.Fs.make_dir_all("/root")?
+        std.sys.Fs.make_dir_all("/outside")?
+        add_file("/outside/precious", AGE + 400)?
+        std.sys.Fs.symlink("/outside", "/root/link")?
+        assert clean(Policy { prune_empty_dirs: true, ..policy() }).is_empty()
+        assert exists("/outside/precious")?
+    }
+}
+
+test "processing a missing directory or a file reports an error" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Null, SystemLog.Null } {
+        std.sys.Fs.make_dir_all("/root")?
+        add_file("/root/file", AGE + 4)?
+        for bad in ["/missing", "/root/file"] {
+            let errors: Vec<str> = []
+            process_dir(bad, policy(), mut errors)
+            assert errors.len() == 1
+        }
+        assert exists("/root/file")?
+    }
+}
+
+test "removal failures are reported" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+        build_tree()?
+        assert (try remove_item("/root/does-not-exist", policy())).is_err()
+        assert (try remove_item("/root/oldSub1", policy())).is_err()
+        assert exists("/root/oldSub1/oldFile2")?
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("ERROR: ")
+    }
+}
+
+test "empty directory detection" {
+    provide { std.sys.MemFs, std.sys.Clock.Fixed } {
+        build_tree()?
+        assert !is_empty_dir("/root")?
+        assert is_empty_dir("/root/oldEmpty")?
+        assert is_empty_dir("/root/recentSub")?
+        assert (try is_empty_dir("/missing")).is_err()
+        assert (try is_empty_dir("/root/oldFile1")).is_err()
+    }
+}
+
+test "staleness follows the age in days" {
+    provide { std.sys.Clock.Fixed } {
+        let now = std.sys.Clock.wall().ns
+        assert is_stale(std.time.Timestamp { ns: now - (AGE + 1) * DAY_NS }, AGE)
+        assert !is_stale(std.time.Timestamp { ns: now - (AGE - 1) * DAY_NS }, AGE)
+        // An age beyond the timestamp range must not overflow into "everything".
+        assert !is_stale(std.time.Timestamp { ns: now - 400 * DAY_NS }, std.i64.MAX)
+    }
+}
+
+test "extensions" {
+    assert get_ext("file.txt") == "txt"
+    assert get_ext("dir/file.tar.gz") == "gz"
+    assert get_ext("dir/file") == ""
+    assert get_ext("dir.name/file") == ""
+    assert match_ext("test.txt", "")
+    assert match_ext("test.txt", "txt")
+    assert !match_ext("test.doc", "gz")
+}
+
+test "flags are accepted in every form" {
+    let a = parse_args(["-a", "3", "--path=/x", "-extension", "log", "--y", "-d=true", "--prune-empty-dirs=false"], "/tmp")?
+    assert a.age == 3
+    assert a.path == "/x"
+    assert a.ext == "log"
+    assert a.confirm
+    assert a.dry_run
+    assert !a.prune_empty_dirs
+    assert a.positional.is_empty()
+    let b = parse_args(["--age=-7", "--", "-y"], "/tmp")?
+    assert b.age == -7
+    assert b.path == "/tmp"
+    assert !b.confirm
+    assert b.positional.len() == 1
+}
+
+test "bad flags are rejected" {
+    assert (try parse_args(["--nope"], "/tmp")).is_err()
+    assert (try parse_args(["-a"], "/tmp")).is_err()
+    assert (try parse_args(["-a", "x"], "/tmp")).is_err()
+    assert (try parse_args(["-y=maybe"], "/tmp")).is_err()
+    assert (try parse_args(["---a"], "/tmp")).is_err()
+}
+
+test "usage and version text" {
+    assert version_info() == "rmstale v0.0.0"
+    let text = usage("/tmp/here")
+    assert text.contains("(default /tmp/here)")
+    assert text.contains("(REQUIRED)")
+    assert text.contains("(default false)")
+    assert text.contains("--prune-empty-dirs")
+    assert text.contains("$$HOME")
+    assert text.contains("C:\\,")
+}
+
+priv fn answer(input: str) -> bool needs { std.sys.Clock, std.sys.Stdio, std.sys.Stdio.CaptureControl, SystemLog } {
+    std.sys.Stdio.Capture.feed_text(input)
+    prompt("Test prompt.")
+}
+
+test "prompt accepts clear answers and re-asks otherwise" {
+    for yes in ["y\n", "yes\n", "YES\n", "yeah\n", "yup\n", "  y  \r\n", "y", "maybe\ny\n"] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+            assert answer(yes)
+        }
+    }
+    for no in ["n\n", "no\n", "nope\n", "nah\n", "", "maybe\n", "maybe\nn\n"] {
+        provide { std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+            assert !answer(no)
+        }
+    }
+}
+
+priv fn run_in_memory(args: [str]) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, SystemLog } {
+    run(args, "/work")
+}
+
+priv fn set_fake_env() needs { std.sys.Env.TestControl } {
+    for name in ["HOME", "USERPROFILE"] {
+        std.sys.Env.Test.set(name, "/home/tester")
+    }
+    for name in ["TMPDIR", "TEMP", "TMP"] {
+        std.sys.Env.Test.set(name, "/faketmp")
+    }
+}
+
+test "run prints usage or version without touching files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+        set_fake_env()
+        assert run_in_memory([]) == 0
+        assert run_in_memory(["stray"]) == 0
+        assert run_in_memory(["--help"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("Usage of rmstale")
+        assert run_in_memory(["-v"]) == 0
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("rmstale v0.0.0")
+        assert run_in_memory(["--bogus"]) == 2
+    }
+}
+
+test "run rejects a non-positive age before removing anything" {
+    for age in ["0", "-1"] {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+            set_fake_env()
+            build_tree()?
+            assert run_in_memory(["-a", age.clone(), "-p", "/root", "-y"]) == 1
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("must be a positive integer")
+            assert all_present(EVERY_ENTRY)?
+        }
+    }
+}
+
+test "run refuses protected roots before removing anything" {
+    let paths: Vec<str> = ["/", "/home/tester", "/home/tester/", "/home/x/../tester"]
+    // `\` is a root on Windows only; elsewhere it is an ordinary file name.
+    if std.os.target() is .Windows {
+        paths.push("\\")
+    }
+    for path in paths {
+        provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+            set_fake_env()
+            std.sys.Fs.make_dir_all("/home/tester")?
+            add_file("/home/tester/precious", 400)?
+            // On Windows "/" and "\" are roots of the working directory's drive.
+            let cwd: str = if std.os.target() is .Windows { "C:\\work" } else { "/work" }
+            assert run(["-a", "1", "-p", path.clone(), "-y"], cwd) == 1
+            assert std.sys.Stdio.Capture.stderr_text()?.contains("protected root")
+            assert exists("/home/tester/precious")?
+        }
+    }
+}
+
+test "validate_path refuses exact protected roots only" {
+    provide { std.sys.Env.Test } {
+        set_fake_env()
+        let windows = std.os.target() is .Windows
+        let cwd: str = if windows { "C:\\work" } else { "/work" }
+        let refused: Vec<str> = []
+        let allowed: Vec<str> = ["/faketmp", "/home/tester/Documents", "/var/folders/ab/ef/T", "/tmp/foo", "sub"]
+        refused.push("/home/tester")
+        if windows {
+            for root in ["C:\\", "c:\\", "C:/", "\\", "C:\\a\\..", ".."] {
+                refused.push(root.clone())
+            }
+        } else {
+            for root in ["/", "//", "/etc", "/etc/", "/etc/.", "/etc/../etc", "/usr", "/var", "/boot", "/proc", "/sys"] {
+                refused.push(root.clone())
+            }
+        }
+        for path in refused {
+            assert (try validate_path(path, cwd, false)).is_err()
+            assert (try validate_path(path, cwd, true)).is_ok()
+        }
+        for path in allowed {
+            assert (try validate_path(path, cwd, false)).is_ok()
+        }
+    }
+}
+
+test "run dry run with an extension filter succeeds and keeps files" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+        set_fake_env()
+        build_tree()?
+        assert run_in_memory(["-a", "14", "-e", "yes", "-y", "-d", "-p", "/root"]) == 0
+        assert all_present(EVERY_ENTRY)?
+        assert std.sys.Stdio.Capture.stdout_text()?.contains("with extension 'yes'")
+    }
+}
+
+test "run removes nothing when confirmation is denied" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+        set_fake_env()
+        build_tree()?
+        std.sys.Stdio.Capture.feed_text("n\n")
+        assert run_in_memory(["-a", "14", "-p", "/root"]) == 0
+        assert all_present(EVERY_ENTRY)?
+        let out = std.sys.Stdio.Capture.stdout_text()?
+        assert out.contains("Continue? (y/n)")
+        assert out.contains("Operation not confirmed")
+    }
+}
+
+test "run removes stale files once confirmed" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+        set_fake_env()
+        build_tree()?
+        std.sys.Stdio.Capture.feed_text("y\n")
+        assert run_in_memory(["-a", "14", "-p", "/root"]) == 0
+        assert !exists("/root/oldFile1")?
+        assert exists("/root/recentFile1")?
+    }
+}
+
+test "run exits non-zero when processing fails" {
+    provide { std.sys.MemFs, std.sys.Env.Test, std.sys.Clock.Fixed, std.sys.Stdio.Capture, SystemLog.Null } {
+        set_fake_env()
+        assert run_in_memory(["-a", "30", "-p", "/nonexistent/path", "-y"]) == 1
+        assert std.sys.Stdio.Capture.stderr_text()?.contains("Something went wrong")
+    }
+}

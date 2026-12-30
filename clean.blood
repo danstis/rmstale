@@ -1,0 +1,152 @@
+// The directory walk that removes stale files and empty directories.
+namespace rmstale
+
+pub struct Policy {
+    pub root: str
+    pub age: i64
+    pub ext: str = ""
+    pub dry_run: bool = false
+    pub prune_empty_dirs: bool = false
+}
+
+const NS_PER_DAY: i64 = 86_400_000_000_000
+
+/// Ages past this reach beyond what a timestamp can hold, so nothing is that old.
+const MAX_AGE_DAYS: i64 = 100_000
+
+pub fn is_stale(modified: std.time.Timestamp, age: i64) -> bool needs { std.sys.Clock } {
+    if age > MAX_AGE_DAYS {
+        return false
+    }
+    modified.ns < std.sys.Clock.wall().ns - age * NS_PER_DAY
+}
+
+/// The text after the last `.` in the final path element, or `""`.
+pub fn get_ext(path: str) -> str {
+    let i = path.len()
+    while i > 0 {
+        let c = path.byte(i - 1)
+        if c == '/' || (c == '\\' && std.os.target() is .Windows) {
+            break
+        }
+        if c == '.' {
+            return path[i..]
+        }
+        i -= 1
+    }
+    ""
+}
+
+pub fn match_ext(name: str, ext: str) -> bool {
+    ext.is_empty() || get_ext(name) == ext
+}
+
+pub fn is_empty_dir(path: str) -> bool needs { std.sys.Fs } fails { std.sys.IoError } {
+    let listing = std.sys.Fs.list_lossless(path)?
+    listing.entries.is_empty() && listing.invalid.is_empty()
+}
+
+/// Removes one file, link or empty directory, unless it is the root or this is a dry run.
+pub fn remove_item(path: str, policy: Policy) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SystemLog } fails { std.sys.IoError } {
+    if path == policy.root {
+        log(.Info, "Not removing folder '$path' as it is the root folder...")
+        return
+    }
+    if policy.dry_run {
+        log(.Info, "[DRY RUN] '$path' would be removed...")
+        return
+    }
+    log(.Info, "Removing '$path'...")
+    std.sys.Fs.remove(path) catch {
+        std.sys.IoError { kind, path: failed } => {
+            let error = std.sys.IoError { kind, path: failed.clone() }
+            log(.Error, "$error")
+            fail error
+        }
+    }
+}
+
+priv struct Child {
+    path: str
+    name: str
+    is_dir: bool
+    modified: std.time.Timestamp
+}
+
+/// Names that are not valid UTF-8 can only be addressed as raw bytes. Files are
+/// still cleaned up; directories are reported, as they cannot be listed.
+priv fn process_raw_name(dir: str, name: [u8], policy: Policy, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SystemLog } {
+    let full = std.path.OsPath.from_str(dir).join(name)
+    let shown = child_path(dir, std.text.from_utf8_lossy(name))
+    try {
+        let st = std.sys.Fs.stat_os(full)?
+        if st.kind is .Dir {
+            errors.push("$shown: directory name is not valid UTF-8, skipped")
+        } else if is_stale(st.modified, policy.age) && match_ext(std.text.from_utf8_lossy(name), policy.ext) {
+            if policy.dry_run {
+                log(.Info, "[DRY RUN] '$shown' would be removed...")
+            } else {
+                log(.Info, "Removing '$shown'...")
+                std.sys.Fs.remove_os(full)?
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => {
+            let message = "$shown: $kind"
+            log(.Error, message)
+            errors.push(message.clone())
+        }
+    }
+}
+
+/// Reads every entry's metadata before anything is removed, so a directory that
+/// cannot be read completely is left alone.
+priv fn read_children(dir: str, names: [std.sys.DirEntry]) -> Vec<Child> needs { std.sys.Fs } fails { std.sys.IoError } {
+    let children: Vec<Child> = []
+    for entry in names {
+        let path = child_path(dir, entry.name)
+        // `lstat`: a link or junction is never walked into.
+        let st = std.sys.Fs.lstat(path)?
+        children.push(Child {
+            path,
+            name: entry.name.clone(),
+            is_dir: st.kind is .Dir,
+            modified: st.modified,
+        })
+    }
+    children
+}
+
+priv fn walk(dir: str, policy: Policy, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SystemLog } fails { std.sys.IoError } {
+    let info = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(dir))?
+    let listing = std.sys.Fs.list_lossless(dir)?
+    let children = read_children(dir, listing.entries.view_of())?
+
+    for child in children {
+        if child.is_dir {
+            process_dir(child.path, policy, mut errors)
+        } else if is_stale(child.modified, policy.age) && match_ext(child.name, policy.ext) {
+            remove_item(child.path, policy) catch {
+                std.sys.IoError { kind, path } => errors.push("$path: $kind")
+            }
+        }
+    }
+    for name in listing.invalid {
+        process_raw_name(dir, name.view_of(), policy, mut errors)
+    }
+
+    if is_empty_dir(dir)? {
+        // With an extension filter only `--prune-empty-dirs` removes directories.
+        if policy.prune_empty_dirs || (policy.ext.is_empty() && is_stale(info.modified, policy.age)) {
+            remove_item(dir, policy)?
+        }
+    }
+}
+
+/// Cleans `dir` and everything below it. Failures are collected in `errors` and
+/// the walk carries on, so one bad entry does not hide the others.
+pub fn process_dir(dir: str, policy: Policy, mut errors: Vec<str>) needs { std.sys.Fs, std.sys.Clock, std.sys.Stdio, SystemLog } {
+    walk(dir, policy, mut errors) catch {
+        std.sys.IoError { kind, path } => errors.push("$path: $kind")
+    }
+}

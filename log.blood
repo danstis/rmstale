@@ -1,0 +1,54 @@
+// Log lines go to the console and to the operating system log.
+namespace rmstale
+
+@derive(Copy, Eq)
+pub enum Level {
+    Info
+    Warning
+    Error
+}
+
+shareable extern service Native {
+    fn syslog(level: i32, msg: [u8]) = "rmstale_syslog"
+}
+
+/// The operating system log: the Windows event log, or syslog.
+pub service SystemLog {
+    fn emit(level: Level, line: str);
+}
+
+pub layer SystemLog.Live: SystemLog needs { Native } {
+    fn emit(level: Level, line: str) {
+        let code: i32 = match level {
+            .Info => 0,
+            .Warning => 1,
+            .Error => 2,
+        }
+        Native.syslog(code, std.bytes.of_str(line))
+    }
+}
+
+pub layer SystemLog.Null: SystemLog {
+    fn emit(level: Level, line: str) {}
+}
+
+/// Writes `LEVEL: hh:mm:ss message`. Errors go to stderr, the rest to stdout.
+pub fn log(level: Level, msg: str) needs { std.sys.Clock, std.sys.Stdio, SystemLog } {
+    let tag: str = match level {
+        .Info => "INFO : ",
+        .Warning => "WARN : ",
+        .Error => "ERROR: ",
+    }
+    let now: std.time.Timestamp = std.sys.Clock.wall()
+    let stamp: str = try { std.time.format_civil(std.time.local(now)?, "%H:%M:%S") } catch {
+        std.sys.IoError { .. } => "??:??:??"
+    }
+    let line = "$tag$stamp $msg\n"
+    SystemLog.emit(level, line)
+    // A closed console must not stop a clean-up run.
+    if level == .Error {
+        std.sys.Stdio.eprintln("$tag$stamp $msg")
+    } else {
+        let _ = try std.sys.Stdio.write_out(line)
+    }
+}

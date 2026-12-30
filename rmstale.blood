@@ -1,0 +1,133 @@
+// rmstale removes stale files and directories.
+namespace rmstale
+
+/// Replaced with the release version by the release workflow.
+const APP_VERSION: str = "0.0.0"
+
+const EXIT_SUCCESS: u8 = 0
+const EXIT_PROCESSING_ERROR: u8 = 1
+const EXIT_USAGE_ERROR: u8 = 2
+
+pub fn version_info() -> str {
+    "rmstale v$APP_VERSION"
+}
+
+priv fn print(text: str) needs { std.sys.Stdio } {
+    let _ = try std.sys.Stdio.write_out(text)
+}
+
+/// Reads one line from standard input, keeping whatever follows it in `pending`.
+priv fn read_line(mut pending: str) -> Option<str> needs { std.sys.Stdio } fails { std.sys.IoError, std.Malformed } {
+    loop {
+        if (try pending.find("\n")) is .Ok(at) {
+            let line: str = pending[..at].clone()
+            let rest: str = pending[at + 1..].clone()
+            pending = rest
+            return .Some(line)
+        }
+        let chunk = std.bytes.Bytes.with_capacity(256)
+        if std.sys.Stdio.read_in(mut chunk)? == 0 {
+            if pending.is_empty() {
+                return .None
+            }
+            return .Some(std.mem.take(mut pending))
+        }
+        pending.push(chunk.to_str()?)
+    }
+}
+
+/// Asks until the answer is clearly yes or no. End of input means no.
+pub fn prompt(question: str) -> bool needs { std.sys.Clock, std.sys.Stdio, SystemLog } {
+    print("$question Continue? (y/n) ")
+    let pending = ""
+    try {
+        while read_line(mut pending)? is .Some(line) {
+            match std.text.ascii_lower_str(line.trim()) {
+                "y" | "yes" | "yeah" | "yup" => return true,
+                "n" | "no" | "nope" | "nah" => return false,
+                _ => print("Please answer y or n: "),
+            }
+        }
+    } catch {
+        std.sys.IoError { kind, .. } => log(.Error, "Failed to read user input: $kind")
+        std.Malformed { .. } => log(.Error, "Failed to read user input: not valid UTF-8")
+    }
+    false
+}
+
+/// The whole command line program; returns the process exit code. Relative
+/// `--path` values resolve against `cwd`.
+pub fn run(args: [str], cwd: str) -> u8 needs { std.sys.Fs, std.sys.Env, std.sys.Clock, std.sys.Stdio, SystemLog } {
+    let default_path = std.sys.temp_dir()
+    let parsed = try parse_args(args, default_path)
+    let .Ok(opts) = parsed else {
+        if parsed is .Err(error) {
+            std.sys.Stdio.eprintln(error.message)
+        }
+        print(usage(default_path))
+        return EXIT_USAGE_ERROR
+    }
+
+    let no_arguments = opts.flags_seen == 0 && opts.positional.is_empty()
+    let stray_argument = !opts.positional.is_empty() && !opts.positional[0].starts_with("-")
+    if opts.help || no_arguments || stray_argument {
+        print(usage(default_path))
+        return EXIT_SUCCESS
+    }
+    if opts.version {
+        print("${version_info()}\n")
+        return EXIT_SUCCESS
+    }
+    // A zero or negative age would make every file stale.
+    if opts.age <= 0 {
+        std.sys.Stdio.eprintln("Error: --age must be a positive integer (got ${opts.age})")
+        print(usage(default_path))
+        return EXIT_PROCESSING_ERROR
+    }
+
+    let folder = absolute(opts.path, cwd)
+
+    let valid = try validate_path(folder, cwd, opts.allow_system_paths)
+    if valid is .Err(refused) {
+        std.sys.Stdio.eprintln("Error: --path \"${refused.path}\" resolves to a protected root \"${refused.resolved}\"; pass --allow-system-paths to override")
+        print(usage(default_path))
+        return EXIT_PROCESSING_ERROR
+    }
+
+    let ext_message = if opts.ext.is_empty() { "" } else { " with extension '${opts.ext}'" }
+
+    if !opts.confirm && !opts.dry_run && !prompt("WARNING: Will remove files and folders recursively below '$folder'$ext_message older than ${opts.age} days.") {
+        log(.Warning, "Operation not confirmed, exiting.")
+        return EXIT_SUCCESS
+    }
+
+    log(.Info, "rmstale started against folder '$folder'$ext_message for contents older than ${opts.age} days.")
+
+    let policy = Policy {
+        root: folder.clone(),
+        age: opts.age,
+        ext: opts.ext.clone(),
+        dry_run: opts.dry_run,
+        prune_empty_dirs: opts.prune_empty_dirs,
+    }
+    let errors: Vec<str> = []
+    process_dir(folder, policy, mut errors)
+    if !errors.is_empty() {
+        log(.Error, "Something went wrong: ${std.text.join(errors, "\n")}")
+        return EXIT_PROCESSING_ERROR
+    }
+    EXIT_SUCCESS
+}
+
+pub fn main() -> u8 {
+    provide { std.sys.Host, std.sys.FsSys, Native, SystemLog.Live } {
+        let args = std.os.args()
+        let cwd = std.sys.cwd() catch {
+            std.sys.IoError { kind, .. } => {
+                std.sys.Stdio.eprintln("Error: cannot read the working directory: $kind")
+                return EXIT_PROCESSING_ERROR
+            }
+        }
+        run(args.view_of(), cwd)
+    }
+}

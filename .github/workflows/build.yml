@@ -6,6 +6,7 @@ on:
       - main
       - beta
       - "feature/*"
+      - "feat/*"
       - "fix/*"
   pull_request:
     branches:
@@ -13,37 +14,23 @@ on:
   workflow_dispatch:
 
 jobs:
-  golangci:
-    name: Lint
-    runs-on: ubuntu-latest
-    steps:
-      - uses: actions/checkout@v7
-      - uses: actions/setup-go@v7
-        with:
-          go-version: 1.27
-      - name: golangci-lint
-        uses: golangci/golangci-lint-action@v10.0.0 # https://github.com/marketplace/actions/run-golangci-lint
-        with:
-          # Optional: version of golangci-lint to use in form of v1.2 or v1.2.3 or `latest` to use the latest version
-          version: latest
-
   build:
-    name: Build
-    runs-on: ubuntu-latest
+    name: Build (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, ubuntu-24.04-arm, macos-latest, windows-latest]
     steps:
       - name: Check out code
         uses: actions/checkout@v7
-      - name: Set up Go 1.x
-        uses: actions/setup-go@v7
-        with:
-          go-version: ^1.25
-        id: go
+      - name: Set up Blood
+        uses: ./.github/actions/setup-blood
+      - name: Check
+        run: blood check
+      - name: Lint
+        run: blood lint
       - name: Run tests
-        run: go test -v ./... -coverprofile=coverage.out -covermode=count -json > test-report.out
-      - name: Run GoReleaser
-        uses: goreleaser/goreleaser-action@v7.3.0
-        with:
-          version: latest
-          args: build --snapshot --clean
-        env:
-          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: blood test
+      - name: Build
+        run: blood build rmstale.main -o rmstale-ci

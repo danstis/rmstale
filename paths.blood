@@ -1,0 +1,51 @@
+// Path canonicalisation and the protected-roots guard.
+namespace rmstale
+
+/// `path` made absolute against `cwd`, with `.`, `..` and repeated separators folded.
+pub fn absolute(path: str, cwd: str) -> str {
+    let flavor = std.path.host_flavor()
+    let anchored = if path.is_empty() { cwd.clone() } else { std.path.anchor_in(flavor, cwd, path) }
+    std.path.normalize_in(flavor, anchored)
+}
+
+/// `name` inside `dir`, using the host's separator.
+pub fn child_path(dir: str, name: str) -> str {
+    let windows = std.os.target() is .Windows
+    let sep: str = if windows { "\\" } else { "/" }
+    if dir.ends_with(sep) || dir.ends_with("/") { "$dir$name" } else { "$dir$sep$name" }
+}
+
+/// Locations that are refused without `--allow-system-paths`. Matching is exact,
+/// so sub-paths such as `/var/tmp` or `~/Documents` stay reachable.
+pub fn protected_roots(cwd: str) -> Vec<str> needs { std.sys.Env } {
+    let roots: Vec<str> = []
+    if std.os.target() is .Windows {
+        roots.push("C:\\")
+        roots.push("c:\\")
+    } else {
+        for root in ["/", "/etc", "/usr", "/var", "/boot", "/proc", "/sys"] {
+            roots.push(root.clone())
+        }
+    }
+    if std.sys.home_dir() is .Some(home) && !home.is_empty() {
+        roots.push(absolute(home, cwd))
+    }
+    roots
+}
+
+pub struct ProtectedPath {
+    pub path: str
+    pub resolved: str
+}
+
+pub fn validate_path(path: str, cwd: str, allow_system_paths: bool) needs { std.sys.Env } fails { ProtectedPath } {
+    if allow_system_paths {
+        return
+    }
+    let cleaned = absolute(path, cwd)
+    for root in protected_roots(cwd) {
+        if cleaned == root {
+            fail ProtectedPath { path: path.clone(), resolved: cleaned.clone() }
+        }
+    }
+}
